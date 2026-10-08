@@ -1,8 +1,8 @@
-const Clip = require("../models/clips");
 const express = require("express");
 const path = require('path');
 const fs = require("fs");
 const ffmpeg = require("fluent-ffmpeg");
+const Clip = require("../models/clips");
 const Matches = require("../models/match");
 const Player = require("../models/players");
 const Playlist = require("../models/playlist").default || require("../models/playlist");
@@ -10,10 +10,10 @@ const Series = require("../models/series");
 const Match = require("../models/match");
 const MatchLiveDetails = require("../models/matchlive");
 const { getInningsClipCount } = require("../utils/helpers");
-const { type } = require("os");
 const { addPlayerHands } = require("../helpers/updateClips");
 const { checkloggedinadmin } = require("../utils/checkUser");
 const { checkloggedinuser } = require("../utils/checkUser");
+const User = require("../models/user");
 
 const router = express.Router();
 
@@ -217,8 +217,8 @@ router.get("/allclips", async (req, res) => {
             }
         } else {
             // legacy 'sort' parameter (default desc)
-            const sortLegacy = sort === 'asc' ? 1 : -1;
-            sortOrder = { createdAt: sortLegacy };
+            const sortLegacy = sort === 'asc' ? -1 : 1;
+            sortOrder = { size: sortLegacy };
         }
         console.log(filter, req.query, sortOrder, 'final filter and sort');
         const clips = await Clip.find(filter)
@@ -416,7 +416,7 @@ router.get("/matches", checkloggedinuser, async (req, res) => {
 });
 
 // ✅ UPDATE a clip
-router.put("/update-clip/:id", checkloggedinadmin, async (req, res) => {
+router.put("/update-clip/:id", async (req, res) => {
     try {
         const updatedClip = await Clip.findByIdAndUpdate(req.params.id, req.body, {
             new: true,
@@ -632,6 +632,7 @@ router.get("/all_clips", async (req, res) => {
             page = 1,
             limit = 20,
             sort = "desc",
+            duration
         } = req.query;
         console.log(req.query, 'query')
         // Build filter dynamically
@@ -724,7 +725,7 @@ router.get("/all_clips", async (req, res) => {
         // Fetch clips
         console.log(filter, 'final filter')
         const clips = await Clip.find(filter)
-            .sort({ createdAt: sort === "asc" ? 1 : -1 })
+            .sort({ size: sort === "asc" ? 1 : -1 })
             .skip(skip)
             .limit(parseInt(limit));
 
@@ -1139,9 +1140,14 @@ router.post("/playlists/:id/remove-video", async (req, res) => {
 });
 
 // POST /clips/bulk-update
-router.post('/bulk-update', checkloggedinadmin, async (req, res) => {
+router.post('/bulk-update', checkloggedinuser, async (req, res) => {
     try {
-        const { ids, updates } = req.body;
+        const { ids, updates, uidfromtoken } = req.body;
+
+        const user = await User.findOne({ _id: uidfromtoken });
+        if (user.is_banned) {
+            return res.status(400).json({ success: false, message: 'You are banned' });
+        }
 
         if (!ids || !Array.isArray(ids) || ids.length === 0) {
             return res.status(400).json({ success: false, message: 'No clip IDs provided' });
@@ -1154,7 +1160,7 @@ router.post('/bulk-update', checkloggedinadmin, async (req, res) => {
         if (updates.hasOwnProperty('conflictField')) updateFields['flag.conflictFields'] = updates.conflictField;
         if (updates.hasOwnProperty('reviewStatus')) updateFields['flag.reviewStatus'] = updates.reviewStatus;
         if (updates.hasOwnProperty('reported')) updateFields.reported = updates.reported;
-
+        updateFields['flag.flaggedBy'] = req.body.uidfromtoken;
         // Also allow updating labels if needed (e.g., shotType, ballType) – optional
         if (updates.hasOwnProperty('shotType')) updateFields['labels.shotType'] = updates.shotType;
         // ... add other fields as required
@@ -1169,6 +1175,127 @@ router.post('/bulk-update', checkloggedinadmin, async (req, res) => {
             success: true,
             modifiedCount: result.modifiedCount,
             message: `${result.modifiedCount} clip(s) updated`
+        });
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// routes/clips.js
+router.get("/flaggers", async (req, res) => {
+    try {
+        const { search, sort = "pending" } = req.query;
+
+        const pipeline = [
+            { $match: { "flag.isFlagged": true, "flag.flaggedBy": { $ne: null } } },
+            {
+                $group: {
+                    _id: "$flag.flaggedBy",
+                    totalCount: { $sum: 1 },
+                    pendingCount: {
+                        $sum: { $cond: [{ $eq: ["$flag.reviewStatus", "pending"] }, 1, 0] },
+                    },
+                    acceptedCount: {
+                        $sum: { $cond: [{ $eq: ["$flag.reviewStatus", "fixed"] }, 1, 0] },
+                    },
+                    dismissedCount: {
+                        $sum: { $cond: [{ $eq: ["$flag.reviewStatus", "dismissed"] }, 1, 0] },
+                    },
+                    lastFlagAt: { $max: "$flag.flaggedAt" },
+                    flags: { $push: "$$ROOT" },
+                },
+            },
+            // Join user info
+            {
+                $lookup: {
+                    from: "users",
+                    localField: "_id",
+                    foreignField: "_id",
+                    as: "userInfo",
+                },
+            },
+            { $unwind: { path: "$userInfo", preserveNullAndEmptyArrays: true } },
+            {
+                $project: {
+                    _id: 1,
+                    username: "$userInfo.username",
+                    email: "$userInfo.email",
+                    banned: { $ifNull: ["$userInfo.banState.banned", false] },
+                    totalCount: 1,
+                    pendingCount: 1,
+                    acceptedCount: 1,
+                    dismissedCount: 1,
+                    lastFlagAt: 1,
+                    flags: 1,
+                },
+            },
+        ];
+
+        // Sorting
+        let sortStage = {};
+        switch (sort) {
+            case "total": sortStage = { totalCount: -1 }; break;
+            case "accuracy":
+                // Lower accuracy first (only users with some decisions)
+                sortStage = { acceptedCount: 1, dismissedCount: -1 };
+                break;
+            case "recent": sortStage = { lastFlagAt: -1 }; break;
+            case "pending":
+            default: sortStage = { pendingCount: -1 };
+        }
+        pipeline.push({ $sort: sortStage });
+
+        // Optional search
+        if (search) {
+            pipeline.splice(0, 0, {
+                $match: { "flag.details": { $regex: search, $options: "i" } },
+            });
+        }
+
+        let flaggers = await Clip.aggregate(pipeline);
+
+        // Client-side search by username/email (since user info comes from lookup)
+        if (search) {
+            const t = search.toLowerCase();
+            flaggers = flaggers.filter((f) =>
+                `${f.username || ""} ${f.email || ""}`.toLowerCase().includes(t)
+            );
+        }
+
+        // Truncate flag arrays to save bandwidth
+        flaggers = flaggers.map((f) => ({
+            ...f,
+            flags: (f.flags || []).slice(0, 50), // max 50 per user
+        }));
+
+        // Stats
+        const [totalFlags, uniqueFlaggers, pending, banned] = await Promise.all([
+            Clip.countDocuments({ "flag.isFlagged": true }),
+            Clip.distinct("flag.flaggedBy").then((a) => a.length),
+            Clip.countDocuments({ "flag.isFlagged": true, "flag.reviewStatus": "pending" }),
+            User.countDocuments({ "banState.banned": true }),
+        ]);
+
+        res.json({
+            success: true,
+            flaggers,
+            stats: { totalFlags, uniqueFlaggers, pending, banned },
+        });
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// POST /clips/bulk-update
+router.post('/ban/:userId', checkloggedinadmin, async (req, res) => {
+    try {
+        const { userId } = req.body;
+        await User.updateOne({ _id: userId }, { $set: { is_banned: true } })
+        res.json({
+            success: true,
+            message: `user banned`
         });
     } catch (err) {
         console.error(err);

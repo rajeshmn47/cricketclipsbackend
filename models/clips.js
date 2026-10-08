@@ -22,12 +22,17 @@ const clipSchema = new mongoose.Schema({
   league: String,
   season: String,
   duration: Number,
+  size: Number,
   embedding: {
     type: [Number],   // vector stored here
     default: undefined,
   },
   reported: { type: Boolean, default: false }, // simple true/false
   flag: {
+    flaggedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User"
+    },
     isFlagged: { type: Boolean, default: false },
     reason: { type: String, trim: true }, // e.g. label_conflict, video_mismatch, manual
     details: { type: String, trim: true }, // optional free-text info
