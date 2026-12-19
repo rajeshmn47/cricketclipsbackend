@@ -256,12 +256,17 @@
       "missed his length",
       "missed his mark",
       "misses by a few inches",
+      "didn't miss his yorker by much",
       "misses by a few cms",
       "missed the length",
+      "almost yorker",
+      "loses his yorker",
       "short of his mark",
       "does not get it right",
       "but just missed it",
-      "not close to yorker length"
+      "not close to yorker length",
+      "drops this one an inch short",
+      "just a tad short"
     ]
   },
   "lofted": {
