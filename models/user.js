@@ -18,6 +18,10 @@ const userSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    is_banned: {
+      type: Boolean,
+      default: false,
+    },
     phonenumber: {
       type: String,
       required: true,
